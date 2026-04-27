@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+session.json
+*.log
+logs/
+package-lock.json
+
+# Ignore Google Cloud Service Account keys
+dompis-*.json

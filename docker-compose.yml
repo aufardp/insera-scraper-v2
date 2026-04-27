@@ -1,0 +1,39 @@
+version: "3.8"
+
+services:
+  scraper:
+    build: .
+    container_name: oss-scraper-v2
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+    volumes:
+      - ./credentials.json:/app/credentials.json:ro
+      - ./session.json:/app/session.json
+      - ./logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    shm_size: "2gb"
+    networks: [scraper-net]
+
+  redis:
+    image: redis:7-alpine
+    container_name: oss-scraper-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes: [redis-data:/data]
+    networks: [scraper-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  redis-data:
+
+networks:
+  scraper-net:
+    driver: bridge

@@ -1,0 +1,98 @@
+export const TICKET_COLUMNS = [
+  "INCIDENT",
+  "TTR_CUSTOMER",
+  "SUMMARY",
+  "REPORTED_DATE",
+  "OWNER_GROUP",
+  "OWNER",
+  "CUSTOMER_SEGMENT",
+  "SERVICE_TYPE",
+  "WITEL",
+  "WORKZONE",
+  "STATUS",
+  "STATUS_DATE",
+  "TICKET_ID_GAMAS",
+  "REPORTED_BY",
+  "CONTACT_PHONE",
+  "CONTACT_NAME",
+  "CONTACT_EMAIL",
+  "BOOKING_DATE",
+  "DESCRIPTION_ASSIGMENT",
+  "REPORTED_PRIORITY",
+  "SOURCE_TICKET",
+  "SUBSIDIARY",
+  "EXTERNAL_TICKET_ID",
+  "CHANNEL",
+  "CUSTOMER_TYPE",
+  "CLOSED_BY",
+  "CLOSED_REOPEN_BY",
+  "CUSTOMER_ID",
+  "CUSTOMER_NAME",
+  "SERVICE_ID",
+  "SERVICE_NO",
+  "SLG",
+  "TECHNOLOGY",
+  "LAPUL",
+  "GAUL",
+  "ONU_RX",
+  "PENDING_REASON",
+  "DATEMODIFIED",
+  "INCIDENT_DOMAIN",
+  "REGION",
+  "SYMPTOM",
+  "HIERARCHY_PATH",
+  "SOLUTION",
+  "DESCRIPTION_ACTUAL_SOLUTION",
+  "KODE_PRODUK",
+  "PERANGKAT",
+  "TECHNICIAN",
+  "DEVICE_NAME",
+  "WORKLOG_SUMMARY",
+  "LAST_UPDATE_WORKLOG",
+  "CLASSIFICATION_FLAG",
+  "REALM",
+  "RELATED_TO_GAMAS",
+  "TSC_RESULT",
+  "SCC_RESULT",
+  "TTR_AGENT",
+  "TTR_MITRA",
+  "TTR_NASIONAL",
+  "TTR_PENDING",
+  "TTR_REGION",
+  "TTR_WITEL",
+  "TTR_END_TO_END",
+  "NOTE",
+  "GUARANTE_STATUS",
+  "RESOLVE_DATE",
+  "SN_ONT",
+  "TIPE_ONT",
+  "MANUFACTURE_ONT",
+  "IMPACTED_SITE",
+  "CAUSE",
+  "RESOLUTION",
+  "NOTES_ESKALASI",
+  "RK_INFORMATION",
+  "EXTERNAL_TICKET_TIER_3",
+  "CUSTOMER_CATEGORY",
+  "CLASSIFICATION_PATH",
+  "TERRITORY_NEAR_END",
+  "TERRITORY_FAR_END",
+  "URGENCY",
+  "URGENCY_DESCRIPTION",
+];
+
+export const COLUMN_COUNT = TICKET_COLUMNS.length;
+
+export const SHEET_HEADER_ROW: string[] = [...TICKET_COLUMNS];
+
+export function mapRowToValues(ticket: { [key: string]: string | undefined }): (string | number)[] {
+  return TICKET_COLUMNS.map((col: string) => ticket[col] || "");
+}
+
+export function createEmptyTicket(): { [key: string]: string } {
+  const ticket: { [key: string]: string } = {};
+  for (const col of TICKET_COLUMNS) {
+    ticket[col] = "";
+  }
+  return ticket;
+}
