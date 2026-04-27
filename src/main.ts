@@ -1,4 +1,5 @@
 import Redis from "ioredis";
+import http from "http";
 import { ENV } from "./config/env.js";
 import { AuthService } from "./services/auth.js";
 import { ScraperService } from "./services/scraper.js";
@@ -41,15 +42,33 @@ class App {
     );
   }
 
+  private startHealthServer(): void {
+    const server = http.createServer((req, res) => {
+      if (req.url !== "/health") { res.writeHead(404); res.end(); return; }
+      const stats = this.queue.getStats();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        status: "ok",
+        uptime: Math.round(process.uptime()),
+        timestamp: new Date().toISOString(),
+        stats,
+      }));
+    });
+    const port = parseInt(process.env.HEALTH_PORT || "3001");
+    server.listen(port, () => logger.info("Health", `Health check at http://localhost:${port}/health`));
+  }
+
   async initialize(): Promise<void> {
-    logger.info(MOD, "=== OSS Incident Scraper v2.0 ===");
+    logger.info(MOD, "=== OSS Incident Scraper v2.1 ===");
+    this.startHealthServer();
     await this.auth.ensureValidSession();
     await this.sheets.initialize();
     await this.queue.start();
     logger.info(MOD, "Initialized successfully");
   }
 
-  async runOneBatch(): Promise<CycleStats> {
+  async runOneBatch(retryCount = 0): Promise<CycleStats> {
+    const MAX_DISCOVERY_RETRIES = 3;
     const batchId = new Date().toISOString().replace(/[:.]/g, "-");
     const startTime = new Date();
 
@@ -61,12 +80,17 @@ class App {
 
     const totalPagesResult = await this.scraper.discoverTotalPages();
     if (totalPagesResult.pages === 0) {
-      logger.warn(
-        MOD,
-        "Could not discover total pages. Session might be invalid.",
-      );
+      if (retryCount >= MAX_DISCOVERY_RETRIES) {
+        const errMsg = `Cannot discover total pages after ${MAX_DISCOVERY_RETRIES} attempts. Aborting batch.`;
+        logger.error(MOD, errMsg);
+        await this.alerts.send("ERROR", { Error: errMsg });
+        throw new Error(errMsg);
+      }
+
+      logger.warn(MOD, `Page discovery failed (attempt ${retryCount + 1}/${MAX_DISCOVERY_RETRIES}). Re-checking session...`);
       await this.auth.ensureValidSession();
-      return this.runOneBatch();
+      await new Promise(r => setTimeout(r, 30000));
+      return this.runOneBatch(retryCount + 1);
     }
 
     const totalRows = totalPagesResult.totalRows;
@@ -79,6 +103,7 @@ class App {
     const stats = this.queue.getStats();
     const writeStats = this.queue.getWriteStats();
     const dupStats = await this.dedup.getStats();
+    const branchDist = await this.dedup.getBranchDistribution();
     const endTime = new Date();
     const durationMin = Math.round(
       (endTime.getTime() - startTime.getTime()) / 60000,
@@ -108,6 +133,7 @@ class App {
       skipped: stats.skipped,
       errors: stats.errors,
       dedupTracked: dupStats.total,
+      branchDistribution: branchDist,
       byBranch: writeStats,
     });
 

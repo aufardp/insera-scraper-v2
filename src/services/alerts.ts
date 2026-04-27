@@ -44,6 +44,7 @@ export class AlertService {
     skipped: number;
     errors: number;
     dedupTracked: number;
+    branchDistribution: Record<string, number>;
     byBranch: Record<string, { written: number; updated: number; skipped: number }>;
   }): Promise<void> {
     if (!this.enabled) return;
@@ -57,6 +58,10 @@ export class AlertService {
         byBranchText += `\n${branch}: +${stats.written} ~${stats.updated} -${stats.skipped}`;
       }
     }
+    if (!byBranchText) byBranchText = '\n(none this batch)';
+
+    const sortedDist = Object.entries(data.branchDistribution).sort((a, b) => b[1] - a[1]);
+    const distLines = sortedDist.map(([branch, count]) => `${branch}: ${count}`).join(', ');
 
     const processed = data.written + data.updated;
     const remaining = data.dedupTracked - processed;
@@ -80,7 +85,10 @@ Dedup tracked: <code>${data.dedupTracked}</code>
 Processed: <code>${processed}</code> / ${data.dedupTracked}
 Remaining: <code>${remaining >= 0 ? remaining : 0}</code>
 
-📍 By Branch:${byBranchText}
+📍 By Branch (this batch):${byBranchText}
+
+📊 Branch Distribution (${data.dedupTracked} tracked):
+${distLines || '(no data)'}
 `;
 
     await fetch(`https://api.telegram.org/bot${this.token}/sendMessage`, {

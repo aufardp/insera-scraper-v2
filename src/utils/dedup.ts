@@ -4,6 +4,7 @@ import { logger } from './logger.js';
 
 const KEY = 'scraper:incidents:written';
 const ROW_MAP_KEY = 'scraper:incidents:rowmap';
+const BRANCH_COUNT_KEY = 'scraper:branch:counts';
 const TTL = 7 * 24 * 3600;
 
 const HASH_FIELDS = [
@@ -79,6 +80,27 @@ export class DedupService {
     await this.redis.expire(ROW_MAP_KEY, TTL);
   }
 
+  async saveRowLocationBatch(
+    locations: Array<{ incidentId: string; spreadsheetId: string; sheetName: string; rowIndex: number }>
+  ): Promise<void> {
+    if (locations.length === 0) return;
+    const pipeline = this.redis.pipeline();
+    const branchCounts: Record<string, number> = {};
+
+    for (const loc of locations) {
+      pipeline.hset(ROW_MAP_KEY, loc.incidentId,
+        JSON.stringify({ spreadsheetId: loc.spreadsheetId, sheetName: loc.sheetName, rowIndex: loc.rowIndex }));
+      branchCounts[loc.sheetName] = (branchCounts[loc.sheetName] || 0) + 1;
+    }
+
+    for (const [branch, count] of Object.entries(branchCounts)) {
+      pipeline.hincrby(BRANCH_COUNT_KEY, branch, count);
+    }
+    pipeline.expire(ROW_MAP_KEY, TTL);
+    pipeline.expire(BRANCH_COUNT_KEY, TTL);
+    await pipeline.exec();
+  }
+
   async getRowLocation(incidentId: string, spreadsheetId?: string, sheetName?: string): Promise<{ spreadsheetId: string; sheetName: string; rowIndex: number } | null> {
     const data = await this.redis.hget(ROW_MAP_KEY, incidentId).catch(() => null);
     if (!data) return null;
@@ -87,6 +109,48 @@ export class DedupService {
       return null;
     }
     return loc;
+  }
+
+  async getRowLocationsBatch(
+    incidentIds: string[],
+    spreadsheetId?: string,
+    sheetName?: string
+  ): Promise<Map<string, { spreadsheetId: string; sheetName: string; rowIndex: number } | null>> {
+    if (incidentIds.length === 0) return new Map();
+    
+    const pipeline = this.redis.pipeline();
+    incidentIds.forEach(id => {
+      if (id?.trim()) {
+        pipeline.hget(ROW_MAP_KEY, id);
+      } else {
+        pipeline.hget(ROW_MAP_KEY, '');
+      }
+    });
+    const results = await pipeline.exec().catch(() => []);
+
+    const map = new Map<string, { spreadsheetId: string; sheetName: string; rowIndex: number } | null>();
+    incidentIds.forEach((id, i) => {
+      if (!id?.trim()) {
+        map.set(id, null);
+        return;
+      }
+      const data = results?.[i]?.[1] as string | null;
+      if (!data) {
+        map.set(id, null);
+        return;
+      }
+      try {
+        const loc = JSON.parse(data);
+        if (spreadsheetId && sheetName && (loc.spreadsheetId !== spreadsheetId || loc.sheetName !== sheetName)) {
+          map.set(id, null);
+        } else {
+          map.set(id, loc);
+        }
+      } catch {
+        map.set(id, null);
+      }
+    });
+    return map;
   }
 
   private hashTicket(ticket: TicketRow): string {
@@ -99,5 +163,14 @@ export class DedupService {
   async getStats(): Promise<{ total: number }> {
     const total = await this.redis.hlen(KEY).catch(() => 0);
     return { total };
+  }
+
+  async getBranchDistribution(): Promise<Record<string, number>> {
+    const data = await this.redis.hgetall(BRANCH_COUNT_KEY).catch(() => ({}));
+    const result: Record<string, number> = {};
+    for (const [branch, count] of Object.entries(data)) {
+      result[branch] = parseInt(String(count), 10);
+    }
+    return result;
   }
 }

@@ -27,6 +27,7 @@ export const ENV = {
     parseInt(process.env.BATCH_INTERVAL_MINUTES || process.env.CYCLE_INTERVAL_MINUTES || "30") * 60_000,
   PAGE_TIMEOUT: parseInt(process.env.PAGE_LOAD_TIMEOUT || "30000"),
   SCRAPE_DETAILS: process.env.SCRAPE_DETAILS === "true",
+  HEALTH_PORT: parseInt(process.env.HEALTH_PORT || "3001"),
 
   TELEGRAM_TOKEN: process.env.TELEGRAM_BOT_TOKEN || "",
   TELEGRAM_CHAT_ID: process.env.TELEGRAM_CHAT_ID || "",

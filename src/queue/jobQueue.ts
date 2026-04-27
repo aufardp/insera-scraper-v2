@@ -12,11 +12,42 @@ import { logger } from '../utils/logger.js';
 const MOD = 'Queue';
 const QUEUE_NAME = 'oss-scraper';
 
+class AsyncMutex {
+  private locked = false;
+  private queue: Array<() => void> = [];
+
+  async acquire(): Promise<void> {
+    if (!this.locked) {
+      this.locked = true;
+      return;
+    }
+    return new Promise(resolve => this.queue.push(resolve));
+  }
+
+  release(): void {
+    if (this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      next();
+    } else {
+      this.locked = false;
+    }
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await fn();
+    } finally {
+      this.release();
+    }
+  }
+}
+
 export class JobQueue {
   private queue: Queue;
   private worker: Worker | null = null;
   private buffer: TicketRow[] = [];
-  private bufferMutex = false;
+  private bufferLock = new AsyncMutex();
   private stats = { processed: 0, errors: 0, tickets: 0, written: 0, updated: 0, skipped: 0 };
   private branchStats = new Map<string, number>();
   private branchWriteStats = new Map<string, { written: number; updated: number; skipped: number }>();
@@ -93,11 +124,10 @@ export class JobQueue {
 
         if (result.success && result.tickets.length > 0) {
           this.updateBranchStats(result.tickets);
-          while (this.bufferMutex) await new Promise(r => setTimeout(r, 50));
-          this.bufferMutex = true;
-          this.buffer.push(...result.tickets);
-          const shouldFlush = this.buffer.length >= ENV.BATCH_SIZE;
-          this.bufferMutex = false;
+          const shouldFlush = await this.bufferLock.run(async () => {
+            this.buffer.push(...result.tickets);
+            return this.buffer.length >= ENV.BATCH_SIZE;
+          });
 
           if (shouldFlush) await this.flushBuffer();
         }
@@ -130,34 +160,33 @@ export class JobQueue {
     if (lastError) throw lastError;
   }
 
-  async flushBuffer(): Promise<void> {
-    while (this.bufferMutex) await new Promise(r => setTimeout(r, 50));
-    if (this.buffer.length === 0) return;
+async flushBuffer(): Promise<void> {
+    await this.bufferLock.run(async () => {
+      if (this.buffer.length === 0) return;
 
-    this.bufferMutex = true;
-    const batch = [...this.buffer];
-    this.buffer = [];
-    this.bufferMutex = false;
+      const batch = [...this.buffer];
+      this.buffer = [];
 
-    logger.info(MOD, `Flushing ${batch.length} tickets to sheets...`);
-    try {
-      const result = await this.sheets.writeBatch(batch);
-      this.stats.written += result.written;
-      this.stats.updated += result.updated;
-      this.stats.skipped += result.skipped;
-      
-      for (const [branch, data] of Object.entries(result.byBranch)) {
-        const existing = this.branchWriteStats.get(branch) || { written: 0, updated: 0, skipped: 0 };
-        this.branchWriteStats.set(branch, {
-          written: existing.written + data.written,
-          updated: existing.updated + data.updated,
-          skipped: existing.skipped + data.skipped,
-        });
+      logger.info(MOD, `Flushing ${batch.length} tickets to sheets...`);
+      try {
+        const result = await this.sheets.writeBatch(batch);
+        this.stats.written += result.written;
+        this.stats.updated += result.updated;
+        this.stats.skipped += result.skipped;
+        
+        for (const [branch, data] of Object.entries(result.byBranch)) {
+          const existing = this.branchWriteStats.get(branch) || { written: 0, updated: 0, skipped: 0 };
+          this.branchWriteStats.set(branch, {
+            written: existing.written + data.written,
+            updated: existing.updated + data.updated,
+            skipped: existing.skipped + data.skipped,
+          });
+        }
+      } catch (e) {
+        logger.error(MOD, `Flush failed: ${e}`);
+        this.buffer.unshift(...batch);
       }
-    } catch (e) {
-      logger.error(MOD, `Flush failed: ${e}`);
-      this.buffer.unshift(...batch);
-    }
+    });
   }
 
   async start(): Promise<void> {
@@ -180,11 +209,30 @@ export class JobQueue {
   }
 
   async waitUntilEmpty(): Promise<void> {
+    let lastHeartbeat = Date.now();
+    const HEARTBEAT_INTERVAL = 5 * 60 * 1000;
+
     while (true) {
-      const counts = await this.queue.getJobCounts('waiting', 'active');
+      const counts = await this.queue.getJobCounts('waiting', 'active', 'failed');
       const total = (counts.waiting || 0) + (counts.active || 0);
       if (total === 0) break;
-      logger.info(MOD, `Queue status: waiting=${counts.waiting}, active=${counts.active}, buffer=${this.buffer.length}`);
+
+      const now = Date.now();
+      if (now - lastHeartbeat >= HEARTBEAT_INTERVAL) {
+        lastHeartbeat = now;
+        const stats = this.getStats();
+        await this.alerts.send('HEARTBEAT', {
+          'Waiting': String(counts.waiting || 0),
+          'Active': String(counts.active || 0),
+          'Buffer': String(this.buffer.length),
+          'Processed': String(stats.processed),
+          'Tickets': String(stats.tickets),
+          'Written': String(stats.written),
+          'Errors': String(stats.errors),
+        });
+      }
+
+      logger.info(MOD, `Queue: waiting=${counts.waiting}, active=${counts.active}, buffer=${this.buffer.length}, tickets=${this.stats.tickets}`);
       await new Promise(r => setTimeout(r, 10000));
     }
   }

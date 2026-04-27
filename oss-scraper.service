@@ -1,0 +1,16 @@
+[Unit]
+Description=OSS Scraper Service
+After=network.target redis.service
+
+[Service]
+Type=simple
+User=%u
+WorkingDirectory=/Users/pakbreng/Projects/insera-scraper-v2
+ExecStart=/Users/pakbreng/Projects/insera-scraper-v2/run.sh start
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:/Users/pakbreng/Projects/insera-scraper-v2/scraper.log
+StandardError=append:/Users/pakbreng/Projects/insera-scraper-v2/scraper.log
+
+[Install]
+WantedBy=multi-user.target

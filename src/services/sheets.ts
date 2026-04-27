@@ -10,7 +10,6 @@ import { logger } from '../utils/logger.js';
 const MOD = 'Sheets';
 const SHEETS_DELAY_MS = 350;
 const MAX_ROWS_PER_REQUEST = 500;
-const QUOTA_RETRY_DELAY = 5000;
 
 interface SheetTarget {
   spreadsheetId: string;
@@ -21,7 +20,8 @@ interface SheetTarget {
 export class SheetsService {
   private jatimAuth: any;
   private jatengAuth: any;
-  private initializedSheets = new Set<string>();
+  private sheetsWithHeader = new Set<string>();
+  private sheetExists = new Set<string>();
   private sheetRowCount = new Map<string, number>();
 
   constructor(private dedup: DedupService) {
@@ -93,26 +93,34 @@ export class SheetsService {
 
   private async ensureSheet(spreadsheetId: string, sheetName: string): Promise<void> {
     const cacheKey = `${spreadsheetId}:${sheetName}`;
-    if (this.initializedSheets.has(cacheKey)) return;
+    
+    if (this.sheetsWithHeader.has(cacheKey)) {
+      const rowCount = await this.getCurrentRowCount(spreadsheetId, sheetName);
+      this.sheetRowCount.set(cacheKey, rowCount);
+      return;
+    }
 
     const api = this.getApiForSpreadsheet(spreadsheetId);
-    const meta = await api.spreadsheets.get({ spreadsheetId });
-    const exists = meta.data.sheets?.some(s => s.properties?.title === sheetName);
 
-    if (!exists) {
-      await api.spreadsheets.batchUpdate({
-        spreadsheetId,
-        requestBody: { requests: [{ addSheet: { properties: { title: sheetName } } }] },
-      });
-      logger.info(MOD, `Created sheet: ${sheetName} in ${spreadsheetId}`);
+    if (!this.sheetExists.has(cacheKey)) {
+      const meta = await api.spreadsheets.get({ spreadsheetId });
+      const exists = meta.data.sheets?.some(s => s.properties?.title === sheetName);
+      if (!exists) {
+        await api.spreadsheets.batchUpdate({
+          spreadsheetId,
+          requestBody: { requests: [{ addSheet: { properties: { title: sheetName } } }] },
+        });
+        logger.info(MOD, `Created sheet: ${sheetName}`);
+      }
+      this.sheetExists.add(cacheKey);
+      await this.delay(SHEETS_DELAY_MS);
     }
 
     const headerCheck = await api.spreadsheets.values.get({
       spreadsheetId, range: `${sheetName}!A1:A1`,
     }).catch(() => null);
 
-    const hasHeader = headerCheck?.data?.values?.[0]?.[0] === 'INCIDENT';
-    if (!hasHeader) {
+    if (headerCheck?.data?.values?.[0]?.[0] !== 'INCIDENT') {
       await api.spreadsheets.values.update({
         spreadsheetId, range: `${sheetName}!A1`,
         valueInputOption: 'RAW',
@@ -127,61 +135,65 @@ export class SheetsService {
       this.sheetRowCount.set(cacheKey, countRes?.data?.values?.length || 1);
     }
 
-    this.initializedSheets.add(cacheKey);
+    this.sheetsWithHeader.add(cacheKey);
     await this.delay(SHEETS_DELAY_MS);
+  }
+
+  private async getCurrentRowCount(spreadsheetId: string, sheetName: string): Promise<number> {
+    const api = this.getApiForSpreadsheet(spreadsheetId);
+    const countRes = await api.spreadsheets.values.get({
+      spreadsheetId, range: `${sheetName}!A:A`,
+    }).catch(() => null);
+    return countRes?.data?.values?.length || 1;
   }
 
   private async appendNew(spreadsheetId: string, sheetName: string, tickets: TicketRow[]): Promise<number> {
     if (tickets.length === 0) return 0;
 
     const api = this.getApiForSpreadsheet(spreadsheetId);
-    let written = 0;
-    const uniqueTickets: TicketRow[] = [];
     const cacheKey = `${spreadsheetId}:${sheetName}`;
+    let written = 0;
+    const locationBatch: Array<{ incidentId: string; spreadsheetId: string; sheetName: string; rowIndex: number }> = [];
+    let currentRowIndex = await this.getCurrentRowCount(spreadsheetId, sheetName);
 
-    for (const ticket of tickets) {
-      const existingLoc = await this.dedup.getRowLocation(ticket['INCIDENT'], spreadsheetId, sheetName);
-      if (existingLoc) {
-        continue;
-      }
-      uniqueTickets.push(ticket);
-    }
-
-    if (uniqueTickets.length === 0) {
-      logger.info(MOD, `All ${tickets.length} tickets already exist in ${sheetName}, skipping`);
-      return 0;
-    }
-
-    if (uniqueTickets.length < tickets.length) {
-      logger.info(MOD, `Filtered ${tickets.length - uniqueTickets.length} duplicates, writing ${uniqueTickets.length} new tickets to ${sheetName}`);
-    }
-
-    for (let i = 0; i < uniqueTickets.length; i += MAX_ROWS_PER_REQUEST) {
-      const chunk = uniqueTickets.slice(i, i + MAX_ROWS_PER_REQUEST);
+    for (let i = 0; i < tickets.length; i += MAX_ROWS_PER_REQUEST) {
+      const chunk = tickets.slice(i, i + MAX_ROWS_PER_REQUEST);
       const rows = chunk.map(t => mapRowToValues(t));
+      const startRow = currentRowIndex + 1;
 
+      let chunkSuccess = false;
       try {
-        await api.spreadsheets.values.append({
+        await api.spreadsheets.values.update({
           spreadsheetId,
-          range: `${sheetName}!A2`,
+          range: `${sheetName}!A${startRow}`,
           valueInputOption: 'RAW',
-          insertDataOption: 'OVERWRITE',
           requestBody: { values: rows },
         });
         written += chunk.length;
-      } catch (e) {
-        logger.error(MOD, `Append failed: ${e}`);
+        chunkSuccess = true;
+      } catch (e: unknown) {
+        if (String(e).includes('429') || String(e).includes('quota')) {
+          logger.warn(MOD, `Rate limit hit, waiting 10s...`);
+          await this.delay(10000);
+          continue;
+        }
+        logger.error(MOD, `Append chunk failed: ${e}`);
       }
 
-      let rowIndex = this.sheetRowCount.get(cacheKey) || 1;
-      for (const ticket of chunk) {
-        rowIndex++;
-        if (ticket['INCIDENT']) {
-          await this.dedup.saveRowLocation(ticket['INCIDENT'], spreadsheetId, sheetName, rowIndex);
+      if (chunkSuccess) {
+        for (const ticket of chunk) {
+          currentRowIndex++;
+          if (ticket['INCIDENT']) {
+            locationBatch.push({ incidentId: ticket['INCIDENT'], spreadsheetId, sheetName, rowIndex: currentRowIndex });
+          }
         }
+        this.sheetRowCount.set(cacheKey, currentRowIndex);
       }
-      this.sheetRowCount.set(cacheKey, rowIndex);
       await this.delay(SHEETS_DELAY_MS);
+    }
+
+    if (locationBatch.length > 0) {
+      await this.dedup.saveRowLocationBatch(locationBatch);
     }
 
     logger.info(MOD, `Appended ${written} new rows to ${sheetName}`);
@@ -192,54 +204,52 @@ export class SheetsService {
     if (tickets.length === 0) return 0;
 
     const api = this.getApiForSpreadsheet(spreadsheetId);
+    const toAppend: TicketRow[] = [];
+    const updateRequests: Array<{ range: string; values: (string | number)[][] }> = [];
+    const BATCH_UPDATE_SIZE = 50;
     let updated = 0;
-    let quotaErrorCount = 0;
 
-    for (const ticket of tickets) {
-      const loc = await this.dedup.getRowLocation(ticket['INCIDENT'], spreadsheetId, sheetName);
+    const incidentIds = tickets.map(t => t['INCIDENT'] || '');
+    const locationMap = await this.dedup.getRowLocationsBatch(incidentIds, spreadsheetId, sheetName);
+
+    tickets.forEach((ticket) => {
+      const loc = locationMap.get(ticket['INCIDENT'] || '') || null;
       if (!loc) {
-        await this.appendNew(spreadsheetId, sheetName, [ticket]);
-        continue;
+        toAppend.push(ticket);
+        return;
       }
+      const range = `${sheetName}!A${loc.rowIndex}:${this.colLetter(TICKET_COLUMNS.length)}${loc.rowIndex}`;
+      updateRequests.push({ range, values: [mapRowToValues(ticket)] });
+    });
 
+    for (let i = 0; i < updateRequests.length; i += BATCH_UPDATE_SIZE) {
+      const chunk = updateRequests.slice(i, i + BATCH_UPDATE_SIZE);
       try {
-        const range = `${sheetName}!A${loc.rowIndex}:${this.colLetter(TICKET_COLUMNS.length)}${loc.rowIndex}`;
-        await api.spreadsheets.values.update({
-          spreadsheetId: loc.spreadsheetId,
-          range,
-          valueInputOption: 'RAW',
-          requestBody: { values: [mapRowToValues(ticket)] },
+        await api.spreadsheets.values.batchUpdate({
+          spreadsheetId,
+          requestBody: {
+            valueInputOption: 'RAW',
+            data: chunk.map(req => ({ range: req.range, values: req.values })),
+          },
         });
-        updated++;
-        quotaErrorCount = 0;
-      } catch (e) {
-        const errMsg = String(e);
-        if (errMsg.includes('quota') || errMsg.includes('QuotaExceeded')) {
-          quotaErrorCount++;
-          logger.warn(MOD, `Quota exceeded (attempt ${quotaErrorCount}), waiting 5s...`);
-          await this.delay(QUOTA_RETRY_DELAY);
-          try {
-            const range = `${sheetName}!A${loc.rowIndex}:${this.colLetter(TICKET_COLUMNS.length)}${loc.rowIndex}`;
-            await api.spreadsheets.values.update({
-              spreadsheetId: loc.spreadsheetId,
-              range,
-              valueInputOption: 'RAW',
-              requestBody: { values: [mapRowToValues(ticket)] },
-            });
-            updated++;
-            quotaErrorCount = 0;
-          } catch (retryE) {
-            logger.error(MOD, `Update row ${loc.rowIndex} failed after retry: ${retryE}`);
-          }
-        } else {
-          logger.error(MOD, `Update row ${loc.rowIndex} failed: ${e}`);
+        updated += chunk.length;
+      } catch (e: unknown) {
+        if (String(e).includes('429') || String(e).includes('quota')) {
+          logger.warn(MOD, `Rate limit during batchUpdate, waiting 10s...`);
+          await this.delay(10000);
+          i -= BATCH_UPDATE_SIZE;
+          continue;
         }
+        logger.error(MOD, `batchUpdate chunk failed: ${e}`);
       }
-      
       await this.delay(SHEETS_DELAY_MS);
     }
 
-    if (updated > 0) logger.info(MOD, `Updated ${updated} rows in ${sheetName}`);
+    if (toAppend.length > 0) {
+      await this.appendNew(spreadsheetId, sheetName, toAppend);
+    }
+
+    if (updated > 0) logger.info(MOD, `Batch-updated ${updated} rows in ${sheetName}`);
     return updated;
   }
 
@@ -249,50 +259,74 @@ export class SheetsService {
   }> {
     if (tickets.length === 0) return { written: 0, updated: 0, skipped: 0, byBranch: {} };
 
-    const { newTickets, changedTickets, skipped } = await this.dedup.classifyBatch(tickets);
-
-    const newByTarget = new Map<string, { target: SheetTarget; tickets: TicketRow[] }>();
-    const changedByTarget = new Map<string, { target: SheetTarget; tickets: TicketRow[] }>();
-
-    for (const ticket of newTickets) {
-      const target = this.getTarget(ticket);
-      if (!target) continue;
-      const key = `${target.spreadsheetId}:${target.sheetName}`;
-      if (!newByTarget.has(key)) newByTarget.set(key, { target, tickets: [] });
-      newByTarget.get(key)!.tickets.push(ticket);
-    }
-
-    for (const ticket of changedTickets) {
-      const target = this.getTarget(ticket);
-      if (!target) continue;
-      const key = `${target.spreadsheetId}:${target.sheetName}`;
-      if (!changedByTarget.has(key)) changedByTarget.set(key, { target, tickets: [] });
-      changedByTarget.get(key)!.tickets.push(ticket);
-    }
-
     let totalWritten = 0;
     let totalUpdated = 0;
+    let skipped = 0;
     const byBranch: Record<string, { written: number; updated: number; skipped: number }> = {};
+    let newTickets: TicketRow[] = [];
+    let changedTickets: TicketRow[] = [];
 
-    for (const { target, tickets: sheetTickets } of newByTarget.values()) {
-      await this.ensureSheet(target.spreadsheetId, target.sheetName);
-      const w = await this.appendNew(target.spreadsheetId, target.sheetName, sheetTickets);
-      totalWritten += w;
-      const branchName = target.sheetName;
-      if (!byBranch[branchName]) byBranch[branchName] = { written: 0, updated: 0, skipped: 0 };
-      byBranch[branchName].written += w;
+    try {
+      const classified = await this.dedup.classifyBatch(tickets);
+      newTickets = classified.newTickets;
+      changedTickets = classified.changedTickets;
+      skipped = classified.skipped;
+
+      const newByTarget = new Map<string, { target: SheetTarget; tickets: TicketRow[] }>();
+      const changedByTarget = new Map<string, { target: SheetTarget; tickets: TicketRow[] }>();
+
+      for (const ticket of newTickets) {
+        const target = this.getTarget(ticket);
+        if (!target) continue;
+        const key = `${target.spreadsheetId}:${target.sheetName}`;
+        if (!newByTarget.has(key)) newByTarget.set(key, { target, tickets: [] });
+        newByTarget.get(key)!.tickets.push(ticket);
+      }
+
+      for (const ticket of changedTickets) {
+        const target = this.getTarget(ticket);
+        if (!target) continue;
+        const key = `${target.spreadsheetId}:${target.sheetName}`;
+        if (!changedByTarget.has(key)) changedByTarget.set(key, { target, tickets: [] });
+        changedByTarget.get(key)!.tickets.push(ticket);
+      }
+
+      for (const { target, tickets: sheetTickets } of newByTarget.values()) {
+        try {
+          this.sheetRowCount.delete(`${target.spreadsheetId}:${target.sheetName}`);
+          await this.ensureSheet(target.spreadsheetId, target.sheetName);
+          const w = await this.appendNew(target.spreadsheetId, target.sheetName, sheetTickets);
+          totalWritten += w;
+          const branchName = target.sheetName;
+          if (!byBranch[branchName]) byBranch[branchName] = { written: 0, updated: 0, skipped: 0 };
+          byBranch[branchName].written += w;
+        } catch (e) {
+          logger.error(MOD, `Failed to write new tickets to ${target.sheetName}: ${e}`);
+        }
+      }
+
+      if (changedTickets.length > 0) {
+        for (const { target, tickets: sheetTickets } of changedByTarget.values()) {
+          try {
+            this.sheetRowCount.delete(`${target.spreadsheetId}:${target.sheetName}`);
+            await this.ensureSheet(target.spreadsheetId, target.sheetName);
+            const u = await this.updateChanged(target.spreadsheetId, target.sheetName, sheetTickets);
+            totalUpdated += u;
+            const branchName = target.sheetName;
+            if (!byBranch[branchName]) byBranch[branchName] = { written: 0, updated: 0, skipped: 0 };
+            byBranch[branchName].updated += u;
+          } catch (e) {
+            logger.error(MOD, `Failed to update tickets in ${target.sheetName}: ${e}`);
+          }
+        }
+      }
+
+      await this.dedup.markWritten([...newTickets, ...changedTickets]).catch(e => {
+        logger.warn(MOD, `markWritten failed (non-fatal): ${e}`);
+      });
+    } catch (e) {
+      logger.error(MOD, `writeBatch overall error: ${e}`);
     }
-
-    for (const { target, tickets: sheetTickets } of changedByTarget.values()) {
-      await this.ensureSheet(target.spreadsheetId, target.sheetName);
-      const u = await this.updateChanged(target.spreadsheetId, target.sheetName, sheetTickets);
-      totalUpdated += u;
-      const branchName = target.sheetName;
-      if (!byBranch[branchName]) byBranch[branchName] = { written: 0, updated: 0, skipped: 0 };
-      byBranch[branchName].updated += u;
-    }
-
-    await this.dedup.markWritten([...newTickets, ...changedTickets]);
 
     const unknownList = Array.from(this.unknownWorkzones).sort().join(', ');
     logger.info(MOD, `Batch done: +${totalWritten} new, ~${totalUpdated} updated, -${skipped} skipped`);
@@ -308,7 +342,6 @@ export class SheetsService {
 
   clearRowCountCache(): void {
     this.sheetRowCount.clear();
-    this.initializedSheets.clear();
   }
 
   private colLetter(n: number): string {
